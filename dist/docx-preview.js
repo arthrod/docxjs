@@ -3139,8 +3139,9 @@
             var result = [current];
             for (let elem of elements) {
                 if (elem.type == DomType.Paragraph) {
-                    const s = this.findStyle(elem.styleName);
-                    if (s?.paragraphProps?.pageBreakBefore) {
+                    const p = elem;
+                    const s = this.findStyle(p.styleName);
+                    if (s?.paragraphProps?.pageBreakBefore || p.pageBreakBefore) {
                         current.sectProps = sectProps;
                         current.pageBreak = true;
                         current = { sectProps: null, elements: [], pageBreak: false };
