@@ -1,3 +1,4 @@
+import { LengthUsage } from "../document/common";
 import { NumberingPicBullet } from "../document/dom";
 import { ParagraphProperties, parseParagraphProperties } from "../document/paragraph";
 import { parseRunProperties, RunProperties } from "../document/run";
@@ -182,14 +183,45 @@ export function parseNumberingLevelOverrride(elem: Element, xml: XmlParser): Num
 }
 
 export function parseNumberingBulletPicture(elem: Element, xml: XmlParser): NumberingBulletPicture {
-    //TODO
     var pict = xml.element(elem, "pict");
     var shape = pict && xml.element(pict, "shape");
     var imagedata = shape && xml.element(shape, "imagedata");
 
-    return imagedata ? {
-        id: xml.attr(elem, "numPicBulletId"),
-        referenceId: xml.attr(imagedata, "id"),
-        style: xml.attr(shape, "style")
-    } : null;
+    if (imagedata) {
+        return {
+            id: xml.attr(elem, "numPicBulletId"),
+            referenceId: xml.attr(imagedata, "id"),
+            style: xml.attr(shape, "style")
+        };
+    }
+
+    var drawing = xml.element(elem, "drawing");
+
+    if (drawing) {
+        var anchor = xml.element(drawing, "anchor");
+        var inline = xml.element(drawing, "inline");
+        var wrapper = anchor || inline;
+
+        if (wrapper) {
+            var extent = xml.element(wrapper, "extent");
+            var graphic = xml.element(wrapper, "graphic");
+            var graphicData = graphic && xml.element(graphic, "graphicData");
+            var pic = graphicData && xml.element(graphicData, "pic");
+            var blipFill = pic && xml.element(pic, "blipFill");
+            var blip = blipFill && xml.element(blipFill, "blip");
+
+            if (blip) {
+                var width = xml.lengthAttr(extent, "cx", LengthUsage.Emu);
+                var height = xml.lengthAttr(extent, "cy", LengthUsage.Emu);
+
+                return {
+                    id: xml.attr(elem, "numPicBulletId"),
+                    referenceId: xml.attr(blip, "embed"),
+                    style: `width:${width};height:${height}`
+                };
+            }
+        }
+    }
+
+    return null;
 }
