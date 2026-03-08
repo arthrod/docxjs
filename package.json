@@ -1,23 +1,22 @@
 {
-  "name": "docx-preview",
-  "version": "0.3.7",
+  "name": "@inj-src/docx-preview",
+  "version": "0.3.9",
+  "description": "Maintained fork of docx-preview for rendering DOCX documents in HTML.",
   "license": "Apache-2.0",
   "keywords": [
     "word",
     "docx"
   ],
-  "author": {
-    "name": "Volodymyr Baydalka"
-  },
+  "author": "Injamul Islam",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/VolodymyrBaydalka/docxjs.git"
+    "url": "git+https://github.com/inj-src/docxjs.git"
   },
   "dependencies": {
     "jszip": ">=3.0.0"
   },
   "devDependencies": {
-    "rollup": "^4.9.1",
+    "fast-xml-parser": "^5.3.3",
     "@rollup/plugin-terser": "^0.4.4",
     "@rollup/plugin-typescript": "^12.1.4",
     "diff": "^8.0.2",
@@ -26,6 +25,7 @@
     "karma-chrome-launcher": "^3.1.0",
     "karma-firefox-launcher": "^2.1.2",
     "karma-jasmine": "^5.0.0",
+    "rollup": "^4.9.1",
     "tslib": "^2.4.0",
     "typescript": "^5.0.3"
   },
