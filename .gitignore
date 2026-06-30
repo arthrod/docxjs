@@ -4,5 +4,9 @@ bin
 obj
 docx.js.map
 /*.json
+!/tsconfig.types.json
 /*.config
 *.log
+perf-results/
+scripts/compare-optimize-runs.mjs
+scripts/inspect-title-page.mjs

@@ -20,8 +20,6 @@ npm install docx-preview
 Usage
 -----
 ```html
-<!--lib uses jszip-->
-<script src="https://unpkg.com/jszip/dist/jszip.min.js"></script>
 <script src="docx-preview.min.js"></script>
 <script>
     var docData = <document Blob>;
@@ -40,7 +38,7 @@ API
 ```ts
 // renders document into specified element
 renderAsync(
-    document: Blob | ArrayBuffer | Uint8Array, // could be any type that supported by JSZip.loadAsync
+    document: Blob | ArrayBuffer | Uint8Array, //could be Blob, ArrayBuffer or Uint8Array
     bodyContainer: HTMLElement, //element to render document content,
     styleContainer: HTMLElement, //element to render document styles, numbeings, fonts. If null, bodyContainer will be used.
     options: {
@@ -62,6 +60,11 @@ renderAsync(
         renderEndnotes: true, //enables endnotes rendering
         renderComments: false, //enables experimental comments rendering
         renderAltChunks: true, //enables altChunks (html parts) rendering
+        virtualizePages: false, //renders only visible pages for large multi-page documents
+        virtualizePagesOverscan: 2, //how many extra pages stay mounted above/below viewport
+        useWorkerParser: false, //moves unzip + XML parsing into a worker when available
+        mergeAdjacent: false, //merges adjacent text runs with identical formatting
+        workerUrl: string | URL, //explicit worker script URL for bundlers
         debug: boolean = false, //enables additional logging
     }): Promise<WordDocument>
 
@@ -82,6 +85,132 @@ renderDocument(
     styleContainer: HTMLElement,
     options: Options
 ): Promise<void>
+
+// parse once, in any worker or thread, and return a renderable snapshot
+parseToSnapshot(
+    document: Blob | ArrayBuffer | Uint8Array,
+    options?: ParseOptions
+): Promise<DocxSnapshot>
+
+// collect transferable buffers from a snapshot before postMessage(...)
+collectSnapshotTransferables(
+    snapshot: DocxSnapshot
+): Transferable[]
+
+// render from a previously parsed snapshot without unzip / XML parse / repagination
+renderSnapshot(
+    snapshot: DocxSnapshot,
+    bodyContainer: HTMLElement,
+    styleContainer?: HTMLElement,
+    options?: RenderOptions
+): Promise<RenderedSnapshot>
+```
+
+Snapshot API
+-----
+`parseToSnapshot()` is the low-level path for applications that want to manage their own worker and ensure the same DOCX is parsed only once.
+
+Properties:
+- `parseToSnapshot()` is worker-safe and does not create an internal parser worker.
+- `renderSnapshot()` renders directly from `snapshot.pages`.
+- `renderSnapshot()` does not unzip the DOCX again.
+- `renderSnapshot()` does not parse XML again.
+- `renderSnapshot()` does not repaginate.
+
+The snapshot contains:
+- serialized document parts needed for rendering
+- a pruned resource file list for images, fonts and altChunks
+- `pages`, which are the authoritative page boundaries used by the renderer
+
+Worker-managed snapshot example
+-----
+Main thread:
+
+```ts
+import * as docx from "docx-preview";
+
+const worker = new Worker(new URL("./docx-worker.js", import.meta.url), {
+  type: "module"
+});
+
+const buffer = await file.arrayBuffer();
+
+const snapshot = await new Promise((resolve, reject) => {
+  worker.onmessage = event => resolve(event.data.snapshot);
+  worker.onerror = reject;
+  worker.postMessage({ type: "parse-docx", buffer }, [buffer]);
+});
+
+const rendered = await docx.renderSnapshot(snapshot, container, styleContainer, {
+  virtualizePages: true
+});
+
+rendered.scrollToPage(10, { block: "start" });
+```
+
+Worker:
+
+```ts
+import {
+  parseToSnapshot,
+  collectSnapshotTransferables
+} from "docx-preview";
+
+self.onmessage = async event => {
+  if (event.data?.type !== "parse-docx") {
+    return;
+  }
+
+  const snapshot = await parseToSnapshot(event.data.buffer, {
+    breakPages: true,
+    ignoreLastRenderedPageBreak: true
+  });
+
+  self.postMessage(
+    { type: "parsed-docx", snapshot },
+    collectSnapshotTransferables(snapshot)
+  );
+};
+```
+
+`RenderedSnapshot` exposes:
+- `destroy()`
+- `getMountedPages()`
+- `findMountedPage(pageIndex)`
+- `scrollToPage(pageIndex, options)`
+
+Important:
+- `ParseOptions` control page boundaries. Use the same `breakPages` and `ignoreLastRenderedPageBreak` semantics when rendering the snapshot.
+- `RenderOptions` control presentation, for example `virtualizePages`, `renderHeaders`, `renderFooters`, `renderFootnotes`, `renderEndnotes`, and `className`.
+- `snapshot.pages[i].pageIndex` is stable and is copied to `section.docx[data-index]`.
+
+Vite / bundlers
+-----
+When `useWorkerParser` is enabled, automatic worker discovery only works for script-tag builds. In bundlers, pass a concrete `workerUrl`.
+
+For Vite, you can point `workerUrl` at the worker file shipped in this package:
+
+```ts
+import * as docx from "docx-preview";
+
+await docx.renderAsync(file, container, undefined, {
+    useWorkerParser: true,
+    workerUrl: new URL(
+        "docx-preview/dist/docx-preview-worker.js",
+        import.meta.url
+    ).toString()
+});
+```
+
+If your bundler setup does not resolve package asset URLs this way, copy `node_modules/docx-preview/dist/docx-preview-worker.js` into your app's public assets and point `workerUrl` at that file instead:
+
+```ts
+import * as docx from "docx-preview";
+
+await docx.renderAsync(file, container, undefined, {
+    useWorkerParser: true,
+    workerUrl: "/docx-preview-worker.js"
+});
 ```
 
 Thumbnails, TOC and etc.

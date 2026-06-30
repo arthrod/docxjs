@@ -7,13 +7,13 @@ import {
 	WmlTableRow
 } from './document/dom';
 import { CommonProperties } from './document/common';
-import { Options } from './docx-preview';
+import { Options } from './options';
 import { DocumentElement } from './document/document';
 import { WmlParagraph } from './document/paragraph';
 import { asArray, encloseFontFamily, escapeClassName, isString, keyBy, mergeDeep } from './utils';
 import { computePixelToPoint, updateTabStop } from './javascript';
 import { FontTablePart } from './font-table/font-table';
-import { FooterHeaderReference, SectionProperties } from './document/section';
+import { FooterHeaderReference, SectionProperties, SectionType } from './document/section';
 import { WmlRun, RunProperties } from './document/run';
 import { WmlBookmarkStart } from './document/bookmarks';
 import { IDomStyle } from './document/style';
@@ -23,6 +23,8 @@ import { BaseHeaderFooterPart } from './header-footer/parts';
 import { Part } from './common/part';
 import { VmlElement } from './vml/vml';
 import { WmlComment, WmlCommentRangeStart, WmlCommentReference } from './comments/elements';
+import { MountedWindowChange, VirtualizedRenderer } from './virtualized-renderer';
+import { DocumentPager, PaginatedPage, PaginatedSection } from './document-pager';
 
 const ns = {
 	svg: "http://www.w3.org/2000/svg",
@@ -34,10 +36,20 @@ interface CellPos {
 	row: number;
 }
 
-interface Section {
-	sectProps: SectionProperties;
-	elements: OpenXmlElement[];
-	pageBreak: boolean;
+export interface RenderedDocumentHandle {
+	destroy(): void;
+	getMountedPages(): Array<{
+		pageIndex: number;
+		element: HTMLElement;
+	}>;
+	findMountedPage(pageIndex: number): HTMLElement | null;
+	scrollToPage(
+		pageIndex: number,
+		options?: {
+			block?: ScrollLogicalPosition;
+			behavior?: ScrollBehavior;
+		},
+	): boolean;
 }
 
 declare const Highlight: any;
@@ -52,6 +64,7 @@ export class HtmlRenderer {
 	options: Options;
 	styleMap: Record<string, IDomStyle> = {};
 	currentPart: Part = null;
+	currentSectionProps: SectionProperties = null;
 
 	tableVerticalMerges: CellVerticalMergeType[] = [];
 	currentVerticalMerge: CellVerticalMergeType = null;
@@ -72,17 +85,29 @@ export class HtmlRenderer {
 
 	tasks: Promise<any>[] = [];
 	postRenderTasks: any[] = [];
+	pageVirtualizer: VirtualizedRenderer = null;
+	lastMountedWindowSignature: string = null;
 
 	constructor(public htmlDocument: Document) {
 	}
 
-	async render(document: WordDocument, bodyContainer: HTMLElement, styleContainer: HTMLElement = null, options: Options) {
+	async render(document: WordDocument, bodyContainer: HTMLElement, styleContainer: HTMLElement = null, options: Options): Promise<RenderedDocumentHandle> {
 		this.document = document;
 		this.options = options;
 		this.className = options.className;
 		this.rootSelector = options.inWrapper ? `.${this.className}-wrapper` : ':root';
 		this.styleMap = null;
 		this.tasks = [];
+		this.postRenderTasks = [];
+		this.currentTabs = [];
+		this.currentEndnoteIds = [];
+		this.commentMap = {};
+		this.footnoteMap = {};
+		this.endnoteMap = {};
+		this.usedHederFooterParts = [];
+		this.currentSectionProps = null;
+		this.pageVirtualizer?.destroy();
+		this.pageVirtualizer = null;
 
 		if (this.options.renderComments && globalThis.Highlight) {
 			this.commentHighlight = new Highlight();
@@ -131,23 +156,74 @@ export class HtmlRenderer {
 		if (!options.ignoreFonts && document.fontTablePart)
 			this.renderFontTable(document.fontTablePart, styleContainer);
 
-		var sectionElements = this.renderSections(document.documentPart.body);
+		const pages = document.pages ?? new DocumentPager(this.options, this.styleMap).buildPages(document.documentPart.body);
+		const scrollElement = this.resolveVirtualScrollElement(bodyContainer, pages);
+		let bodyHost = bodyContainer;
 
-		if (this.options.inWrapper) {
-			bodyContainer.appendChild(this.renderWrapper(sectionElements));
+		if (scrollElement) {
+			bodyHost = this.options.inWrapper ? this.renderWrapper([]) : this.createElement("div");
+			bodyHost.dataset.docxPageCount = `${pages.length}`;
+			bodyHost.dataset.docxVirtualized = "true";
+
+			if (this.options.inWrapper || bodyHost !== bodyContainer) {
+				bodyContainer.appendChild(bodyHost);
+			}
+
+			this.pageVirtualizer = new VirtualizedRenderer({
+				document: this.htmlDocument,
+				hostElement: bodyHost,
+				scrollElement,
+				items: pages.map(page => ({
+					key: page.key,
+					estimatedSize: page.estimatedHeight
+				})),
+				overscan: this.options.virtualizePagesOverscan,
+				itemGap: this.options.inWrapper ? 30 : 0,
+				centerItems: this.options.inWrapper,
+				renderItem: index => this.renderPage(document.preparePageForRender(pages[index]), document.documentPart.body),
+				onRendered: () => {
+					this.flushPostRenderTasks();
+					this.refreshTabStops();
+				},
+				onWindowChange: payload => {
+					this.emitMountedPageWindowChange(pages, payload);
+				}
+			});
+			this.pageVirtualizer.mount();
 		} else {
-			appendChildren(bodyContainer, sectionElements);
+			var sectionElements = pages.map(page => this.renderPage(document.preparePageForRender(page), document.documentPart.body));
+			bodyHost.dataset.docxPageCount = `${pages.length}`;
+
+			if (this.options.inWrapper) {
+				bodyContainer.appendChild(this.renderWrapper(sectionElements));
+			} else {
+				appendChildren(bodyContainer, sectionElements);
+			}
+
+			this.emitMountedPageWindowChange(pages, {
+				startIndex: pages[0]?.pageIndex ?? 0,
+				endIndex: pages[pages.length - 1]?.pageIndex ?? 0,
+				indices: pages.map((_, index) => index),
+				addedIndices: pages.map((_, index) => index),
+				removedIndices: [],
+				items: sectionElements.map((element, index) => ({
+					index,
+					element
+				})),
+				isScrolling: false
+			});
 		}
 
 		if (this.commentHighlight && options.renderComments) {
 			(CSS as any).highlights.set(`${this.className}-comments`, this.commentHighlight);
 		}
 
-		this.postRenderTasks.forEach(t => t());
+		this.flushPostRenderTasks();
 
 		await Promise.allSettled(this.tasks);
 
 		this.refreshTabStops();
+		return this.createRenderHandle(document, bodyContainer, styleContainer, bodyHost, pages);
 	}
 
 	renderTheme(themePart: ThemePart, styleContainer: HTMLElement) {
@@ -206,34 +282,7 @@ export class HtmlRenderer {
 	}
 
 	processStyles(styles: IDomStyle[]) {
-		const stylesMap = keyBy(styles.filter(x => x.id != null), x => x.id);
-
-		for (const style of styles.filter(x => x.basedOn)) {
-			var baseStyle = stylesMap[style.basedOn];
-
-			if (baseStyle) {
-				style.paragraphProps = mergeDeep(style.paragraphProps, baseStyle.paragraphProps);
-				style.runProps = mergeDeep(style.runProps, baseStyle.runProps);
-
-				for (const baseValues of baseStyle.styles) {
-					const styleValues = style.styles.find(x => x.target == baseValues.target);
-
-					if (styleValues) {
-						this.copyStyleProperties(baseValues.values, styleValues.values);
-					} else {
-						style.styles.push({ ...baseValues, values: { ...baseValues.values } });
-					}
-				}
-			}
-			else if (this.options.debug)
-				console.warn(`Can't find base style ${style.basedOn}`);
-		}
-
-		for (let style of styles) {
-			style.cssName = this.processStyleName(style.id);
-		}
-
-		return stylesMap;
+		return DocumentPager.createStyleMap(styles, this.options);
 	}
 
 	prodessNumberings(numberings: IDomNumbering[]) {
@@ -258,6 +307,7 @@ export class HtmlRenderer {
 					this.processElement(e);
 				}
 			}
+
 		}
 	}
 
@@ -268,8 +318,20 @@ export class HtmlRenderer {
 					"border-left", "border-right", "border-top", "border-bottom",
 					"padding-left", "padding-right", "padding-top", "padding-bottom"
 				]);
+				this.inheritTableCellPadding(table.cellStyle, c.cssStyle);
 
 				this.processElement(c);
+			}
+		}
+	}
+
+	inheritTableCellPadding(input: Record<string, string>, output: Record<string, string>) {
+		if (!input || !output)
+			return;
+
+		for (const key of ["padding-left", "padding-right", "padding-top", "padding-bottom"]) {
+			if (input[key] != null && shouldInheritPadding(output[key])) {
+				output[key] = input[key];
 			}
 		}
 	}
@@ -282,7 +344,7 @@ export class HtmlRenderer {
 		if (attrs == null) attrs = Object.getOwnPropertyNames(input);
 
 		for (var key of attrs) {
-			if (input.hasOwnProperty(key) && !output.hasOwnProperty(key))
+			if (input.hasOwnProperty(key) && (!output.hasOwnProperty(key) || output[key] == null || output[key] === ""))
 				output[key] = input[key];
 		}
 
@@ -326,48 +388,50 @@ export class HtmlRenderer {
 		return elem;
 	}	
 
-	renderSections(document: DocumentElement): HTMLElement[] {
-		const result = [];
+	buildPages(document: DocumentElement): PaginatedPage[] {
+		return new DocumentPager(this.options, this.styleMap).buildPages(document);
+	}
 
-		this.processElement(document);
-		const sections = this.splitBySection(document.children, document.props);
-		const pages = this.groupByPageBreaks(sections);
-		let prevProps = null;
+	renderPage(page: PaginatedPage, document: DocumentElement): HTMLElement {
+		this.currentFootnoteIds = [];
+		this.currentEndnoteIds = page.initialEndnoteIds.slice();
 
-		for (let i = 0, l = pages.length; i < l; i++) {			
-			this.currentFootnoteIds = [];
+		const pageElement = this.createPageElement(this.className, page.pageProps);
+		pageElement.dataset.index = `${page.pageIndex}`;
+		this.renderStyleValues(document.cssStyle, pageElement);
 
-			const section = pages[i][0];
-			let props = section.sectProps;
-			const pageElement = this.createPageElement(this.className, props);
-			this.renderStyleValues(document.cssStyle, pageElement);
+		this.options.renderHeaders && this.renderHeaderFooter(page.pageProps.headerRefs, page.pageProps,
+			page.pageIndex, page.firstOfSection, pageElement);
 
-			this.options.renderHeaders && this.renderHeaderFooter(props.headerRefs, props,
-				result.length, prevProps != props, pageElement);
-
-			for (const sect of pages[i]) {
-				var contentElement = this.createSectionContent(sect.sectProps);
-				this.renderElements(sect.elements, contentElement);
-				pageElement.appendChild(contentElement);
-				props = sect.sectProps;
+		for (const sect of page.sections) {
+			const contentElement = this.createSectionContent(sect.sectProps);
+			sect.elements.forEach(element => {
+				if (element.type == DomType.Table) {
+					this.processTable(element as WmlTable);
+				} else {
+					this.processElement(element);
+				}
+			});
+			if (this.options.mergeAdjacent) {
+				sect.elements.forEach(element => this.ensureOptimizedTree(element));
 			}
-
-			if (this.options.renderFootnotes) {
-				this.renderNotes(this.currentFootnoteIds, this.footnoteMap, pageElement);
-			}
-
-			if (this.options.renderEndnotes && i == l - 1) {
-				this.renderNotes(this.currentEndnoteIds, this.endnoteMap, pageElement);
-			}
-
-			this.options.renderFooters && this.renderHeaderFooter(props.footerRefs, props,
-				result.length, prevProps != props, pageElement);
-
-			result.push(pageElement);
-			prevProps = props;
+			this.currentSectionProps = sect.sectProps;
+			this.renderSectionElements(sect, contentElement);
+			pageElement.appendChild(contentElement);
 		}
 
-		return result;
+		if (this.options.renderFootnotes) {
+			this.renderNotes(this.currentFootnoteIds, this.footnoteMap, pageElement);
+		}
+
+		if (this.options.renderEndnotes && page.isLastPage) {
+			this.renderNotes(this.currentEndnoteIds, this.endnoteMap, pageElement);
+		}
+
+		this.options.renderFooters && this.renderHeaderFooter(page.footerProps.footerRefs, page.footerProps,
+			page.pageIndex, page.firstOfSection, pageElement);
+
+		return pageElement;
 	}
 
 	renderHeaderFooter(refs: FooterHeaderReference[], props: SectionProperties, page: number, firstOfSection: boolean, into: HTMLElement) {
@@ -380,10 +444,16 @@ export class HtmlRenderer {
 		var part = ref && this.document.findPartByRelId(ref.id, this.document.documentPart) as BaseHeaderFooterPart;
 
 		if (part) {
+			const previousPart = this.currentPart;
+			const previousSectionProps = this.currentSectionProps;
 			this.currentPart = part;
+			this.currentSectionProps = props;
 			if (!this.usedHederFooterParts.includes(part.path)) {
 				this.processElement(part.rootElement);
 				this.usedHederFooterParts.push(part.path);
+			}
+			if (this.options.mergeAdjacent) {
+				this.ensureOptimizedTree(part.rootElement);
 			}
 			const [el] = this.renderElements([part.rootElement], into) as HTMLElement[];
 
@@ -398,7 +468,8 @@ export class HtmlRenderer {
 				}
 			}
 
-			this.currentPart = null;
+			this.currentPart = previousPart;
+			this.currentSectionProps = previousSectionProps;
 		}
 	}
 
@@ -421,16 +492,15 @@ export class HtmlRenderer {
 			|| prev.pageSize?.height != next.pageSize?.height;
 	}
 
-	splitBySection(elements: OpenXmlElement[], defaultProps: SectionProperties): Section[] {
-		var current: Section = { sectProps: null, elements: [], pageBreak: false };
+	splitBySection(elements: OpenXmlElement[], defaultProps: SectionProperties): PaginatedSection[] {
+		var current: PaginatedSection = { sectProps: null, elements: [], pageBreak: false };
 		var result = [current];
 
 		for (let elem of elements) {
 			if (elem.type == DomType.Paragraph) {
 				const s = this.findStyle((elem as WmlParagraph).styleName);
 
-				if (s?.paragraphProps?.pageBreakBefore) {
-					current.sectProps = sectProps;
+				if (s?.paragraphProps?.pageBreakBefore && current.elements.length > 0) {
 					current.pageBreak = true;
 					current = { sectProps: null, elements: [], pageBreak: false };
 					result.push(current);
@@ -491,13 +561,111 @@ export class HtmlRenderer {
 			}
 		}
 
+		return this.coalesceEmptySections(this.resolveSectionProps(result));
+	}
+
+	resolveSectionProps(sections: PaginatedSection[]) {
+		let previous: SectionProperties = null;
+
+		for (const section of sections) {
+			if (previous) {
+				section.sectProps = this.mergeSectionProps(previous, section.sectProps);
+			}
+
+			previous = section.sectProps;
+		}
+
+		return sections;
+	}
+
+	mergeSectionProps(base: SectionProperties, override: SectionProperties): SectionProperties {
+		if (!base)
+			return override;
+
+		if (!override)
+			return base;
+
+		if (base === override)
+			return base;
+
+		return {
+			...base,
+			...override,
+			type: override.type ?? base.type,
+			pageSize: override.pageSize ?? base.pageSize,
+			pageMargins: override.pageMargins ?? base.pageMargins,
+			pageBorders: override.pageBorders ?? base.pageBorders,
+			pageNumber: override.pageNumber ?? base.pageNumber,
+			columns: override.columns,
+			footerRefs: override.footerRefs ?? base.footerRefs,
+			headerRefs: override.headerRefs ?? base.headerRefs,
+			titlePage: override.titlePage ?? base.titlePage,
+		};
+	}
+
+	coalesceEmptySections(sections: PaginatedSection[]) {
+		const result: PaginatedSection[] = [];
+
+		for (let i = 0; i < sections.length; i++) {
+			const section = sections[i];
+			const next = sections[i + 1];
+
+			if (next && !section.pageBreak && !this.sectionHasVisibleContent(section) && !this.sectionForcesStandalonePage(section)) {
+				next.elements = [...section.elements, ...next.elements];
+				next.sectProps = this.mergeSectionProps(section.sectProps, next.sectProps);
+				next.pageBreak = section.pageBreak || next.pageBreak;
+				continue;
+			}
+
+			result.push(section);
+		}
+
 		return result;
 	}
 
-	groupByPageBreaks(sections: Section[]): Section[][] {
+	sectionForcesStandalonePage(section: PaginatedSection) {
+		switch (section.sectProps?.type) {
+			case SectionType.EvenPage:
+			case SectionType.OddPage:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	sectionHasVisibleContent(section: PaginatedSection) {
+		return section.elements?.some(element => this.elementHasVisibleContent(element)) ?? false;
+	}
+
+	elementHasVisibleContent(element: OpenXmlElement) {
+		if (!element)
+			return false;
+
+		switch (element.type) {
+			case DomType.Text:
+			case DomType.DeletedText:
+				return !!(element as WmlText).text?.trim();
+
+			case DomType.Image:
+			case DomType.Drawing:
+			case DomType.Table:
+			case DomType.Symbol:
+			case DomType.Tab:
+			case DomType.NoBreakHyphen:
+			case DomType.FootnoteReference:
+			case DomType.EndnoteReference:
+			case DomType.CommentReference:
+			case DomType.AltChunk:
+				return true;
+		}
+
+		return element.children?.some(child => this.elementHasVisibleContent(child)) ?? false;
+	}
+
+	groupByPageBreaks(sections: PaginatedSection[]): PaginatedSection[][] {
 		let current = [];
 		let prev: SectionProperties;
-		const result: Section[][] = [current];
+		const result: PaginatedSection[][] = [current];
 
 		for (let s of sections) {
 			current.push(s);
@@ -711,6 +879,12 @@ section.${c}>footer { z-index: 1; }
 		var notes = noteIds.map(id => notesMap[id]).filter(x => x);
 
 		if (notes.length > 0) {
+			notes.forEach(note => {
+				this.processElement(note);
+				if (this.options.mergeAdjacent) {
+					this.ensureOptimizedTree(note);
+				}
+			});
 			var result = this.createElement("ol", null, this.renderElements(notes));
 			into.appendChild(result);
 		}
@@ -886,7 +1060,7 @@ section.${c}>footer { z-index: 1; }
 		if (elems == null)
 			return null;
 
-		var result = elems.flatMap(e => this.renderElement(e)).filter(e => e != null);
+		var result = elems.flatMap(e => e ? this.renderElement(e) : null).filter(e => e != null);
 
 		if (into)
 			appendChildren(into, result);
@@ -903,6 +1077,10 @@ section.${c}>footer { z-index: 1; }
 	}
 
 	renderParagraph(elem: WmlParagraph) {
+		if (elem.sectionProps && !this.elementHasVisibleContent(elem)) {
+			return null;
+		}
+
 		var result = this.renderContainer(elem, "p");
 
 		const style = this.findStyle(elem.styleName);
@@ -917,6 +1095,8 @@ section.${c}>footer { z-index: 1; }
 		if (numbering) {
 			result.classList.add(this.numberingClass(numbering.id, numbering.level));
 		}
+
+		this.normalizeRenderedDrawingParagraph(result);
 
 		return result;
 	}
@@ -1032,12 +1212,32 @@ section.${c}>footer { z-index: 1; }
 
 	renderDrawing(elem: OpenXmlElement) {
 		var result = this.renderContainer(elem, "div");
+		const anchor = elem.props?.drawingAnchor;
+		const pageMargins = this.currentSectionProps?.pageMargins;
+		const isPageRelativeAnchor = anchor?.wrapType == "wrapNone"
+			&& pageMargins
+			&& (anchor?.posX?.relative == "page" || anchor?.posY?.relative == "page");
 
 		result.style.display = "inline-block";
-		result.style.position = "relative";
 		result.style.textIndent = "0px";
 
 		this.renderStyleValues(elem.cssStyle, result);
+
+		if (isPageRelativeAnchor) {
+			result.style.display = "block";
+			result.style.position = "absolute";
+
+			if (anchor.posX?.relative == "page" && anchor.posX.offset) {
+				result.style.left = `calc(${anchor.posX.offset} - ${pageMargins.left ?? "0px"})`;
+			}
+
+			if (anchor.posY?.relative == "page" && anchor.posY.offset) {
+				result.style.top = `calc(${anchor.posY.offset} - ${pageMargins.top ?? "0px"})`;
+			}
+		}
+		else if (!result.style.position) {
+			result.style.position = "relative";
+		}
 
 		return result;
 	}
@@ -1060,8 +1260,23 @@ section.${c}>footer { z-index: 1; }
 		result.style.transform = transform?.trim();
 
 		if (this.document) {
+			// Relationship/image part id (`a:blip/@r:embed`, e.g. `rId7`). At this
+			// point `elem.src` still holds the relationship id (it is replaced with
+			// the loaded image URL below), so capture it first. It is unique per
+			// image even when several images share the same `wp:docPr/@id`.
+			const relId = elem.src;
 			this.tasks.push(this.document.loadDocumentImage(elem.src, this.currentPart).then(x => {
 				result.src = x;
+				if (this.options.onImageRendered && (elem.docPrId || relId)) {
+					result.onload = () => {
+						this.options.onImageRendered({
+							docPrId: elem.docPrId,
+							relId,
+							imgEl: result,
+							naturalSize: { width: result.naturalWidth, height: result.naturalHeight }
+						});
+					};
+				}
 			}));
 		}
 
@@ -1077,11 +1292,190 @@ section.${c}>footer { z-index: 1; }
 	}
 
 	renderBreak(elem: WmlBreak) {
+		if (elem.break == "column") {
+			const result = this.createElement("span");
+			result.style.display = "block";
+			result.style.height = "0";
+			result.style.breakAfter = "column";
+			return result;
+		}
+
 		if (elem.break == "textWrapping") {
 			return this.createElement("br");
 		}
 
 		return null;
+	}
+
+	renderSectionElements(section: PaginatedSection, contentElement: HTMLElement) {
+		if (this.shouldRenderManualColumns(section)) {
+			this.renderManualColumns(section, contentElement);
+			return;
+		}
+
+		this.renderElements(section.elements, contentElement);
+	}
+
+	shouldRenderManualColumns(section: PaginatedSection) {
+		const columns = section.sectProps?.columns;
+
+		if (!columns || columns.numberOfColumns <= 1 || columns.equalWidth)
+			return false;
+
+		if (!columns.columns?.length || columns.columns.length < columns.numberOfColumns)
+			return false;
+
+		return this.hasColumnBreak(section.elements);
+	}
+
+	hasColumnBreak(elements: OpenXmlElement[]) {
+		return elements?.some(element => this.elementHasBreak(element, "column")) ?? false;
+	}
+
+	elementHasBreak(element: OpenXmlElement, type: WmlBreak["break"]) {
+		if (!element)
+			return false;
+
+		if (element.type == DomType.Break) {
+			return (element as WmlBreak).break == type;
+		}
+
+		return element.children?.some(child => this.elementHasBreak(child, type)) ?? false;
+	}
+
+	renderManualColumns(section: PaginatedSection, contentElement: HTMLElement) {
+		const columns = section.sectProps.columns;
+		const groups = this.splitSectionByColumnBreaks(section.elements);
+		const columnCount = Math.max(columns.numberOfColumns, groups.length);
+
+		contentElement.style.columnCount = "";
+		contentElement.style.columnGap = "";
+		contentElement.style.columnRule = "";
+		contentElement.style.display = "flex";
+		contentElement.style.alignItems = "flex-start";
+		contentElement.style.gap = columns.space ?? "0";
+
+		for (let i = 0; i < columnCount; i++) {
+			const column = this.createElement("div");
+			const columnProps = columns.columns?.[i];
+
+			column.style.boxSizing = "border-box";
+			column.style.minWidth = "0";
+			column.style.flex = "0 0 auto";
+			column.style.width = columnProps?.width ?? this.getEqualColumnWidth(columns);
+
+			if (!columnProps?.width) {
+				column.style.flex = "1 1 0";
+			}
+
+			if (columns.separator && i > 0) {
+				column.style.borderLeft = "1px solid black";
+				column.style.paddingLeft = columns.space ?? "0";
+			}
+
+			this.renderElements(groups[i] ?? [], column);
+			contentElement.appendChild(column);
+		}
+	}
+
+	getEqualColumnWidth(columns: SectionProperties["columns"]) {
+		const count = Math.max(columns?.numberOfColumns ?? 1, 1);
+		return `calc((100% - (${columns?.space ?? "0"} * ${count - 1})) / ${count})`;
+	}
+
+	splitSectionByColumnBreaks(elements: OpenXmlElement[]) {
+		const result: OpenXmlElement[][] = [[]];
+		let current = result[0];
+
+		for (const element of elements) {
+			const fragments = this.splitElementByColumnBreaks(element);
+
+			for (let i = 0; i < fragments.length; i++) {
+				current.push(...fragments[i]);
+
+				if (i < fragments.length - 1) {
+					current = [];
+					result.push(current);
+				}
+			}
+		}
+
+		return result;
+	}
+
+	splitElementByColumnBreaks(element: OpenXmlElement): OpenXmlElement[][] {
+		if (element?.type != DomType.Paragraph || !element.children?.length) {
+			return [[element]];
+		}
+
+		const fragments = this.splitParagraphChildrenByColumnBreaks(element.children);
+
+		if (fragments.length == 1) {
+			return [[element]];
+		}
+
+		return fragments.map(children => {
+			if (!children.length)
+				return [];
+
+			return [{ ...element, children }];
+		});
+	}
+
+	splitParagraphChildrenByColumnBreaks(children: OpenXmlElement[]) {
+		const result: OpenXmlElement[][] = [[]];
+		let current = result[0];
+
+		for (const child of children) {
+			const fragments = this.splitChildByColumnBreaks(child);
+
+			for (let i = 0; i < fragments.length; i++) {
+				const fragment = fragments[i];
+
+				if (fragment) {
+					current.push(fragment);
+				}
+
+				if (i < fragments.length - 1) {
+					current = [];
+					result.push(current);
+				}
+			}
+		}
+
+		return result;
+	}
+
+	splitChildByColumnBreaks(child: OpenXmlElement): (OpenXmlElement | null)[] {
+		if (!child?.children?.length) {
+			return [child];
+		}
+
+		const result: (OpenXmlElement | null)[] = [];
+		let current: OpenXmlElement[] = [];
+		let hasBreak = false;
+
+		for (const nestedChild of child.children) {
+			if (this.isColumnBreakElement(nestedChild)) {
+				result.push(current.length ? { ...child, children: current } : null);
+				current = [];
+				hasBreak = true;
+				continue;
+			}
+
+			current.push(nestedChild);
+		}
+
+		if (!hasBreak) {
+			return [child];
+		}
+
+		result.push(current.length ? { ...child, children: current } : null);
+		return result;
+	}
+
+	isColumnBreakElement(elem: OpenXmlElement) {
+		return elem?.type == DomType.Break && (elem as WmlBreak).break == "column";
 	}
 
 	renderInserted(elem: OpenXmlElement): Node | Node[] {
@@ -1142,12 +1536,22 @@ section.${c}>footer { z-index: 1; }
 			return null;
 
 		const result = this.createElement("span");
+		const style = elem.cssStyle ? { ...elem.cssStyle } : null;
+		const drawingOnlyOffset = this.extractDrawingOnlyRunOffset(style, elem);
 
 		if (elem.id)
 			result.id = elem.id;
 
 		this.renderClass(elem, result);
-		this.renderStyleValues(elem.cssStyle, result);
+		this.renderStyleValues(style, result);
+
+		if (drawingOnlyOffset) {
+			result.style.display = "inline-block";
+			result.style.lineHeight = "0";
+			result.style.position = "relative";
+			result.style.top = drawingOnlyOffset;
+			result.style.verticalAlign = "top";
+		}
 
 		if (elem.verticalAlign) {
 			const wrapper = this.createElement(elem.verticalAlign as any);
@@ -1159,6 +1563,53 @@ section.${c}>footer { z-index: 1; }
 		}
 
 		return result;
+	}
+
+	extractDrawingOnlyRunOffset(style: Record<string, string>, elem: WmlRun) {
+		const verticalAlign = style?.["vertical-align"];
+
+		if (!verticalAlign || !this.isDrawingOnlyRun(elem) || !/^[-\d.]+(?:pt|px)$/.test(verticalAlign)) {
+			return null;
+		}
+
+		delete style["vertical-align"];
+		return verticalAlign;
+	}
+
+	isDrawingOnlyRun(elem: WmlRun) {
+		if (!elem.children?.length) {
+			return false;
+		}
+
+		return elem.children.every(child => this.isDrawingOnlyInlineElement(child));
+	}
+
+	isDrawingOnlyInlineElement(elem: OpenXmlElement) {
+		switch (elem?.type) {
+			case DomType.Drawing:
+			case DomType.Image:
+				return true;
+			case DomType.Run:
+			case DomType.Hyperlink:
+			case DomType.SmartTag:
+				return elem.children?.every(child => this.isDrawingOnlyInlineElement(child)) ?? false;
+			default:
+				return false;
+		}
+	}
+
+	normalizeRenderedDrawingParagraph(paragraph: HTMLParagraphElement) {
+		if (!paragraph || paragraph.childElementCount != 1 || paragraph.textContent?.trim()) {
+			return;
+		}
+
+		if (!paragraph.querySelector("img, svg")) {
+			return;
+		}
+
+		paragraph.style.lineHeight = "0";
+		paragraph.style.minHeight = "0";
+		paragraph.style.fontSize = "0";
 	}
 
 	renderTable(elem: WmlTable) {
@@ -1405,6 +1856,9 @@ section.${c}>footer { z-index: 1; }
 
 
 	renderStyleValues(style: Record<string, string>, ouput: HTMLElement) {
+		if (!style)
+			return;
+
 		for (let k in style) {
 			if (k.startsWith("$")) {
 				ouput.setAttribute(k.slice(1), style[k]);
@@ -1553,6 +2007,209 @@ section.${c}>footer { z-index: 1; }
 	later(func: Function) { 
 		this.postRenderTasks.push(func);
 	}
+
+	flushPostRenderTasks(fromIndex: number = 0) {
+		if (fromIndex >= this.postRenderTasks.length)
+			return;
+
+		const tasks = this.postRenderTasks.splice(fromIndex);
+		tasks.forEach(task => task());
+	}
+
+	resolveVirtualScrollElement(bodyContainer: HTMLElement, pages: PaginatedPage[]): HTMLElement {
+		if (!this.options.virtualizePages || pages.length < 2 || this.options.renderComments)
+			return null;
+
+		return findScrollableElement(bodyContainer, this.htmlDocument);
+	}
+
+	createRenderHandle(
+		document: WordDocument,
+		bodyContainer: HTMLElement,
+		styleContainer: HTMLElement,
+		bodyHost: HTMLElement,
+		pages: PaginatedPage[]
+	): RenderedDocumentHandle {
+		const pageIndexMap = new Map(pages.map((page, index) => [page.pageIndex, index]));
+
+		return {
+			destroy: () => {
+				if (this.commentHighlight && this.options.renderComments) {
+					(CSS as any).highlights.delete(`${this.className}-comments`);
+				}
+
+				this.pageVirtualizer?.destroy();
+				this.pageVirtualizer = null;
+
+				removeAllElements(bodyContainer);
+
+				if (styleContainer && styleContainer !== bodyContainer) {
+					removeAllElements(styleContainer);
+				}
+
+				void document.dispose();
+			},
+			getMountedPages: () => {
+				if (this.pageVirtualizer) {
+					return this.pageVirtualizer.getMountedItems().map(item => ({
+						pageIndex: pages[item.index].pageIndex,
+						element: item.element
+					}));
+				}
+
+				return this.getStaticMountedPages(bodyHost);
+			},
+			findMountedPage: (pageIndex: number) => {
+				if (this.pageVirtualizer) {
+					const virtualIndex = pageIndexMap.get(pageIndex);
+					return virtualIndex == null ? null : this.pageVirtualizer.findMountedItem(virtualIndex);
+				}
+
+				return bodyHost.querySelector(`section.${this.className}[data-index="${pageIndex}"]`);
+			},
+			scrollToPage: (pageIndex: number, options = {}) => {
+				const virtualIndex = pageIndexMap.get(pageIndex);
+
+				if (virtualIndex == null) {
+					return false;
+				}
+
+				if (this.pageVirtualizer) {
+					this.pageVirtualizer.scrollToIndex(virtualIndex, options);
+					return true;
+				}
+
+				const page = bodyHost.querySelector(`section.${this.className}[data-index="${pageIndex}"]`) as HTMLElement | null;
+
+				if (!page) {
+					return false;
+				}
+
+				page.scrollIntoView(options);
+				return true;
+			}
+		};
+	}
+
+	getStaticMountedPages(bodyHost: HTMLElement) {
+		return Array
+			.from(bodyHost.querySelectorAll(`section.${this.className}[data-index]`))
+			.map(element => ({
+				pageIndex: Number((element as HTMLElement).dataset.index),
+				element: element as HTMLElement
+			}));
+	}
+
+	emitMountedPageWindowChange(pages: PaginatedPage[], payload: MountedWindowChange) {
+		if (!this.options.onMountedPageWindowChange) {
+			return;
+		}
+
+		const pageIndices = payload.indices.map(index => pages[index]?.pageIndex).filter(index => index != null);
+		const signature = pageIndices.join(",");
+
+		if (signature === this.lastMountedWindowSignature) {
+			return;
+		}
+
+		this.lastMountedWindowSignature = signature;
+
+		this.options.onMountedPageWindowChange({
+			startPageIndex: pageIndices[0] ?? 0,
+			endPageIndex: pageIndices[pageIndices.length - 1] ?? 0,
+			pageIndices,
+			addedPageIndices: payload.addedIndices.map(index => pages[index]?.pageIndex).filter(index => index != null),
+			removedPageIndices: payload.removedIndices.map(index => pages[index]?.pageIndex).filter(index => index != null),
+			pages: payload.items.map(item => ({
+				pageIndex: pages[item.index]?.pageIndex,
+				element: item.element
+			})).filter(item => item.pageIndex != null),
+			isScrolling: payload.isScrolling
+		});
+	}
+
+	collectEndnoteIds(elements: OpenXmlElement[], output: string[]) {
+		if (!elements)
+			return;
+
+		for (const element of elements) {
+			if (element.type == DomType.EndnoteReference) {
+				output.push((element as WmlNoteReference).id);
+			}
+
+			if (element.children?.length) {
+				this.collectEndnoteIds(element.children, output);
+			}
+		}
+	}
+
+	estimatePageHeight(props: SectionProperties) {
+		const defaultPageHeight = 1122;
+		const pageHeight = parseSizeToPixels(props?.pageSize?.height) ?? defaultPageHeight;
+		return pageHeight + (this.options.inWrapper ? 30 : 0);
+	}
+
+	optimizeChildren(children: OpenXmlElement[]) {
+		const result: OpenXmlElement[] = [];
+
+		for (const child of children) {
+			const previous = result[result.length - 1];
+
+			if (this.canMergeRuns(previous as WmlRun, child as WmlRun)) {
+				for (const grandChild of child.children ?? []) {
+					grandChild.parent = previous as WmlRun;
+					(previous as WmlRun).children.push(grandChild);
+				}
+				continue;
+			}
+
+			if (this.canMergeText(previous as WmlText, child as WmlText)) {
+				(previous as WmlText).text += (child as WmlText).text;
+				continue;
+			}
+
+			result.push(child);
+		}
+
+		return result;
+	}
+
+	ensureOptimizedTree(element: OpenXmlElement) {
+		if ((element as any).__optimizedRuns)
+			return;
+
+		if (element.children?.length) {
+			element.children.forEach(child => this.ensureOptimizedTree(child));
+			element.children = this.optimizeChildren(element.children);
+			element.children.forEach(child => child.parent = element);
+		}
+
+		(element as any).__optimizedRuns = true;
+	}
+
+	canMergeRuns(left: WmlRun, right: WmlRun) {
+		if (!left || !right || left.type != DomType.Run || right.type != DomType.Run)
+			return false;
+
+		if (left.fieldRun || right.fieldRun || left.id || right.id)
+			return false;
+
+		if (left.verticalAlign != right.verticalAlign || left.className != right.className || left.styleName != right.styleName)
+			return false;
+
+		if (!sameStyleMap(left.cssStyle, right.cssStyle))
+			return false;
+
+		return this.hasSimpleInlineChildren(left) && this.hasSimpleInlineChildren(right);
+	}
+
+	canMergeText(left: WmlText, right: WmlText) {
+		return left?.type == DomType.Text && right?.type == DomType.Text;
+	}
+
+	hasSimpleInlineChildren(run: WmlRun) {
+		return (run.children ?? []).every(child => simpleInlineChildTypes.has(child.type));
+	}
 }
 
 type ChildType = Node | string;
@@ -1562,7 +2219,8 @@ function removeAllElements(elem: HTMLElement) {
 }
 
 function appendChildren(elem: Node, children: (Node | string)[]) {
-	children.forEach(c => elem.appendChild(isString(c) ? document.createTextNode(c) : c));
+	const ownerDocument = elem.ownerDocument ?? document;
+	children.forEach(c => elem.appendChild(isString(c) ? ownerDocument.createTextNode(c) : c));
 }
 
 function findParent<T extends OpenXmlElement>(elem: OpenXmlElement, type: DomType): T {
@@ -1572,4 +2230,74 @@ function findParent<T extends OpenXmlElement>(elem: OpenXmlElement, type: DomTyp
 		parent = parent.parent;
 
 	return <T>parent;
+}
+
+function findScrollableElement(elem: HTMLElement, htmlDocument: Document): HTMLElement {
+	const defaultView = htmlDocument.defaultView;
+	let current: HTMLElement = elem;
+
+	while (current) {
+		const style = defaultView?.getComputedStyle(current);
+		const overflowY = style?.overflowY ?? '';
+		const overflow = style?.overflow ?? '';
+
+		if (/(auto|scroll|overlay)/.test(`${overflowY} ${overflow}`)) {
+			return current;
+		}
+
+		current = current.parentElement;
+	}
+
+	return null;
+}
+
+function parseSizeToPixels(value: string): number {
+	if (!value)
+		return null;
+
+	const match = /^(-?\d*\.?\d+)(px|pt|pc|in|cm|mm|q)?$/i.exec(value.trim());
+
+	if (!match)
+		return null;
+
+	const amount = parseFloat(match[1]);
+	const unit = (match[2] ?? "px").toLowerCase();
+
+	switch (unit) {
+		case "pt": return amount * 96 / 72;
+		case "pc": return amount * 16;
+		case "in": return amount * 96;
+		case "cm": return amount * 96 / 2.54;
+		case "mm": return amount * 96 / 25.4;
+		case "q": return amount * 96 / 101.6;
+		default: return amount;
+	}
+}
+
+function shouldInheritPadding(value: string) {
+	if (value == null || value === "")
+		return true;
+
+	return /^0(?:\.0+)?(?:px|pt|pc|in|cm|mm|q)?$/i.test(value.trim());
+}
+
+const simpleInlineChildTypes = new Set([
+	DomType.Text,
+	DomType.DeletedText,
+	DomType.Break,
+	DomType.Tab,
+	DomType.NoBreakHyphen,
+	DomType.Symbol,
+	DomType.FootnoteReference,
+	DomType.EndnoteReference,
+]);
+
+function sameStyleMap(left: Record<string, string>, right: Record<string, string>) {
+	const leftKeys = Object.keys(left ?? {});
+	const rightKeys = Object.keys(right ?? {});
+
+	if (leftKeys.length != rightKeys.length)
+		return false;
+
+	return leftKeys.every(key => left[key] == right[key]);
 }
