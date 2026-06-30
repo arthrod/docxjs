@@ -37,6 +37,12 @@ export interface Options {
     }) => void;
     onImageRendered?: (payload: {
         docPrId: string;
+        /**
+         * Relationship/image part id (`a:blip/@r:embed`, e.g. `rId7`). Unique per
+         * image even when several images share the same `docPrId`. Optional for
+         * backward compatibility.
+         */
+        relId?: string;
         imgEl: HTMLImageElement;
         naturalSize: { width: number; height: number };
     }) => void;

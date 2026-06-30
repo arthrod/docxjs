@@ -1260,12 +1260,18 @@ section.${c}>footer { z-index: 1; }
 		result.style.transform = transform?.trim();
 
 		if (this.document) {
+			// Relationship/image part id (`a:blip/@r:embed`, e.g. `rId7`). At this
+			// point `elem.src` still holds the relationship id (it is replaced with
+			// the loaded image URL below), so capture it first. It is unique per
+			// image even when several images share the same `wp:docPr/@id`.
+			const relId = elem.src;
 			this.tasks.push(this.document.loadDocumentImage(elem.src, this.currentPart).then(x => {
 				result.src = x;
-				if (this.options.onImageRendered && elem.docPrId) {
+				if (this.options.onImageRendered && (elem.docPrId || relId)) {
 					result.onload = () => {
 						this.options.onImageRendered({
 							docPrId: elem.docPrId,
+							relId,
 							imgEl: result,
 							naturalSize: { width: result.naturalWidth, height: result.naturalHeight }
 						});

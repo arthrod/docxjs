@@ -6624,12 +6624,14 @@ section.${c}>footer { z-index: 1; }
             transform = `rotate(${elem.rotation}deg) ${transform ?? ''}`;
         result.style.transform = transform?.trim();
         if (this.document) {
+            const relId = elem.src;
             this.tasks.push(this.document.loadDocumentImage(elem.src, this.currentPart).then(x => {
                 result.src = x;
-                if (this.options.onImageRendered && elem.docPrId) {
+                if (this.options.onImageRendered && (elem.docPrId || relId)) {
                     result.onload = () => {
                         this.options.onImageRendered({
                             docPrId: elem.docPrId,
+                            relId,
                             imgEl: result,
                             naturalSize: { width: result.naturalWidth, height: result.naturalHeight }
                         });

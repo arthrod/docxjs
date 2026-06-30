@@ -37,6 +37,7 @@ export interface Options {
     }) => void;
     onImageRendered?: (payload: {
         docPrId: string;
+        relId?: string;
         imgEl: HTMLImageElement;
         naturalSize: {
             width: number;
